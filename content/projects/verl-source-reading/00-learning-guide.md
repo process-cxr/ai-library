@@ -2,7 +2,7 @@
 title: 00 verl Learning Guide
 created: 2026-10-08
 published: 2026-10-08
-modified: 2026-11-03
+modified: 2026-11-30
 type: project
 status: growing
 aliases:
@@ -38,6 +38,8 @@ tags:
 
 读 batch 分配时看整批：128 个 prompt 展开为 512 条 trajectory，进入 8 个训练 rank。读 GRPO 时只看 P0 的四条回答；读 log-prob 或 mask 时，再看其中一条回答的某个 token。
 
+阅读后文时统一使用首页的 `B/G/M/E` 约定：同步主线中 `B=128` 是 prompt group 数，`G=4` 是每组 trajectory 数，`M=32` 经过 `rollout.n` 换算为 128 条 trajectory 的全局 PPO mini-batch，`E=1` 是 PPO epoch。`separate_async` 的 `parameter_sync_step=4` 只是把一个 global step 的 128 个 prompt group 拆成四次各 32 个 group 的局部 `_step_once`；它不等于 `E=4`，也不改变 actor 每次全局 mini-batch 仍为 128 条 trajectory 的定义。首页的 [[projects/verl-source-reading/index#统一计数约定|统一计数约定]] 可以作为各章的计数参照。
+
 文章会标明这些不同尺度。为手算展示的 P0 四行矩阵，不表示真实训练一定将它们放进同一个 micro-batch；短 token 序列也不是示例中文文本的实际分词结果。TQ 存储的变长结构、算法临时使用的 padded 矩阵和模型使用的 packed 输入，会在相应的转换代码旁分别说明。
 
 读到一个函数时，可以先问：P0 现在有哪些字段，保存在谁那里？执行这段代码后多了什么、改变了什么？下一段为什么需要这个结果？如果只记得类名而说不出数据变化，就回到最近的输入输出示例。
@@ -49,8 +51,8 @@ tags:
 算法和轨迹可以沿另一个方向展开：
 
 - [[projects/verl-source-reading/09-ppo-and-grpo-codepath|09 PPO and GRPO Codepath]]：在同一 trainer 中加入 critic，比较 GAE 和组内 advantage。
-- [[projects/verl-source-reading/11-agentic-rl-extension|11 Agentic RL Extension]]：把单轮回答换成工具交互，观察消息、token mask、终止条件和 reward 的变化。
 - [[projects/verl-source-reading/10-async-trainer-and-off-policy|10 Async Trainer and Off-policy]]：允许生成与训练重叠，追踪 trajectory 的参数版本和采样策略。
+- [[projects/verl-source-reading/11-agentic-rl-extension|11 Agentic RL Extension]]：把单轮回答换成工具交互，观察消息、token mask、终止条件和 reward 的变化。
 - [[projects/verl-source-reading/12-on-policy-distillation-and-mopd|12 On-Policy Distillation and MOPD]]：保留学生生成的数据，让额外的教师服务提供逐 token 监督。
 - [[projects/verl-source-reading/verl-sft-training-path|SFT Training Path]]：用同一道题的标准答案直接训练，比较 SFT 与 RL 的数据来源、batch 和 loss。
 
@@ -67,7 +69,7 @@ tags:
 | 参数分片                  | [[training/distributed-training/fsdp\|FSDP]] 的参数、梯度、optimizer state                   |
 | 生成服务                  | [[inference/serving-systems/vllm\|vLLM]] 的请求调度和 KV cache                               |
 
-不必先读完所有基础文章。比如 05 出现 `[4] → [4,1] → [4,5]` 时，配合具体矩阵理解 broadcast；06 出现八个 rank 的分发时，再补进程组和通信，会更容易把概念放回用途。
+不必先读完所有基础文章。比如 05 出现 `[4] → [4,1] → [4,9]` 时，配合具体矩阵理解 broadcast；06 出现八个 rank 的分发时，再补进程组和通信，会更容易把概念放回用途。
 
 ## 怎样确认自己已经理解
 

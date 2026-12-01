@@ -2,7 +2,7 @@
 title: 05 Advantage and Policy Loss
 created: 2026-09-02
 published: 2026-09-02
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -34,12 +34,13 @@ tags:
 
 源码中的 [训练步骤](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/ppo/v1/trainer_base.py#L540) 在 advantage 前调用 `_compute_old_log_prob` 和 `_compute_ref_log_prob`。old policy 是本轮 actor 更新开始之前的概率基准；reference 是固定的参照模型。两者都对已经确定的回答 token 计算概率，不会重新生成另一份回答。
 
-例如，`P0_0_0` 有三个示意 response token `r0,r1,r2`。它们分别对应三个不同的条件概率：
+例如，`P0_0_0` 有七个示意 response token `r0,…,r6`。它们分别对应七个不同的条件概率：
 
 ```text
 π(r0 | prompt)
 π(r1 | prompt, r0)
-π(r2 | prompt, r0, r1)
+…
+π(r6 | prompt, r0, r1, …, r5)
 ```
 
 因此同一句回答进入 old actor、reference 和 current actor 后，token ID 保持相同，变化的是各模型状态给这些 token 分配的概率。
@@ -58,16 +59,16 @@ data["old_log_probs"] = response_from_nested(
 
 reference 随后走相同的输入与输出对齐过程，产出 `ref_log_prob`。reference forward 不更新模型；计算 old log-prob 的 forward 也不更新 actor。本例没有使用 bypass mode，因此即使 rollout 另外保存了 `rollout_log_probs`，也不会直接拿它替代 `old_log_probs`。生成引擎和训练引擎的数值实现可能不同，重新计算为后面的 ratio 提供了训练引擎侧的固定分母。
 
-## 一次 forward 的输入为什么是 `[1,38]`
+## 一次 forward 的输入为什么是 `[1,54]`
 
 这里先放大 rank 0 的一次 micro-batch。沿用 04 的教学排列，以下四条位于重排后全批的下标 `16、17、18、19`，也就是 rank 0 收到的 64 条中的本地下标 `16…19`。所有下标从 0 开始。
 
 | 本次 micro-batch 的行 | trajectory key | prompt 长度 | response 长度 | 完整序列长度 |
 | --------------------- | -------------- | ----------: | ------------: | -----------: |
-| 0                     | `P0_0_0`       |           6 |             3 |            9 |
-| 1                     | `P17_2_0`      |           6 |             5 |           11 |
-| 2                     | `P42_1_0`      |           6 |             4 |           10 |
-| 3                     | `P85_3_0`      |           6 |             2 |            8 |
+| 0                     | `P0_0_0`       |           6 |             7 |           13 |
+| 1                     | `P17_2_0`      |           6 |             7 |           13 |
+| 2                     | `P42_1_0`      |           6 |             9 |           15 |
+| 3                     | `P85_3_0`      |           6 |             7 |           13 |
 
 这是一组固定沿用的教学布局，不是实际运行的 workload-balancing 记录。old-log-prob 阶段，rank 0 以每次 4 条遍历 64 条，因此它是第 5 个 inference micro-batch；训练阶段保留基线 `actor.shuffle=false`，本地 mini-batch 每次 16 条，因此同样四条成为第二个 mini-batch 的第一个 micro-batch，即 `mini=1、micro=0`。
 
@@ -76,13 +77,13 @@ P0 的另外三个回答位于 rank 2、4、6，各自也在本地下标 16。GR
 TQ 取出的 `input_ids` 是 jagged nested tensor，逻辑上有四行，物理上可以理解为连续 values 和行边界：
 
 ```text
-input_ids.values():  38 个 token
-input_ids.offsets(): [0, 9, 20, 30, 38]
+input_ids.values():  54 个 token
+input_ids.offsets(): [0, 13, 26, 41, 54]
 
-第 0 行：values[ 0: 9] = 6 个 prompt token + 3 个 response token
-第 1 行：values[ 9:20] = 6 个 prompt token + 5 个 response token
-第 2 行：values[20:30] = 6 个 prompt token + 4 个 response token
-第 3 行：values[30:38] = 6 个 prompt token + 2 个 response token
+第 0 行：values[ 0:13] = 6 个 prompt token + 7 个 response token
+第 1 行：values[13:26] = 6 个 prompt token + 7 个 response token
+第 2 行：values[26:41] = 6 个 prompt token + 9 个 response token
+第 3 行：values[41:54] = 6 个 prompt token + 7 个 response token
 ```
 
 本例启用 `use_remove_padding=True`，SP=1，且不额外补 packed bucket padding。[`prepare_model_inputs`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/engine/fsdp/transformer_impl.py#L1178) 直接使用有效 token：
@@ -93,12 +94,12 @@ position_ids_rmpad = position_ids.values().unsqueeze(0)
 input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)
 ```
 
-于是输入由“4 条变长序列”变成模型接口上的 `[1,38]`。其中 `1` 是 packed 输入的外层维度，不表示本次只有一个样本；本次仍有四条相互独立的序列。
+于是输入由“4 条变长序列”变成模型接口上的 `[1,54]`。其中 `1` 是 packed 输入的外层维度，不表示本次只有一个样本；本次仍有四条相互独立的序列。
 
 对应的纯文本 `position_ids` 在每个样本起点重新从 0 开始：
 
 ```text
-0 1 … 8 | 0 1 … 10 | 0 1 … 9 | 0 1 … 7
+0 1 … 12 | 0 1 … 12 | 0 1 … 14 | 0 1 … 12
 ```
 
 模型适配后的变长 attention 利用序列边界处理这些 packed tokens。这里不能把 `attention_mask=None` 理解成允许四条回答相互注意：remove-padding 路径依赖兼容的模型 attention 实现。[attention patch](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/models/transformers/monkey_patch.py#L135) 把重置后的 `position_ids` 传给 FlashAttention 路径；适用的模型还会接收 cumulative sequence lengths。完整的模型适配在 [[projects/verl-source-reading/07-model-engine-and-backend|07 Model Engine and Backend]] 展开。
@@ -108,16 +109,16 @@ input_ids_rmpad_rolled = torch.roll(input_ids_rmpad, shifts=-1, dims=1)
 先只看 `P0_0_0`，把 prompt 六个 token 记为 `p0…p5`：
 
 ```text
-输入位置        0   1   2   3   4   5   6   7   8
-input_ids      p0  p1  p2  p3  p4  p5  r0  r1  r2
-该位置预测      p1  p2  p3  p4  p5  r0  r1  r2  下一样本首token
-response所需                        ↑   ↑   ↑
-logit位置                           5   6   7
+输入位置        0   1   2   3   4   5   6   7   8   9   10  11  12
+input_ids      p0  p1  p2  p3  p4  p5  r0  r1  r2  r3  r4  r5  r6
+该位置预测      p1  p2  p3  p4  p5  r0  r1  r2  r3  r4  r5  r6  下一样本首token
+response所需                        ↑   ↑   ↑   ↑   ↑   ↑   ↑
+logit位置                           5   6   7   8   9   10  11
 ```
 
-`torch.roll(..., shifts=-1)` 把下一个 token ID 作为当前位置的 label。普通、非 fused 的输出路径先得到 logits `[1,38,V]`，去掉外层维度后为 `[38,V]`，其中 `V` 是模型词表大小。源码先按 temperature 缩放 logits，本例 temperature=1.0，数值保持不变。随后 `logprobs_from_logits` 从每个位置的词表分布中选出对应 label，得到 `[38]` 的 log-prob，再按原 offsets 还原为四行 nested 输出。
+`torch.roll(..., shifts=-1)` 把下一个 token ID 作为当前位置的 label。普通、非 fused 的输出路径先得到 logits `[1,54,V]`，去掉外层维度后为 `[54,V]`，其中 `V` 是模型词表大小。源码先按 temperature 缩放 logits，本例 temperature=1.0，数值保持不变。随后 `logprobs_from_logits` 从每个位置的词表分布中选出对应 label，得到 `[54]` 的 log-prob，再按原 offsets 还原为四行 nested 输出。
 
-第一条 response 的三个概率来自位置 `5,6,7`，不是 `6,7,8`。最后一个位置预测到了下一条样本的开头，但这个跨样本 label 不属于任何 response 所需的概率，因此后面的切片会排除它；attention 本身仍必须正确隔离样本。
+第一条 response 的七个概率来自位置 `5…11`，不是 `6…12`。最后一个位置预测到了下一条样本的开头，但这个跨样本 label 不属于任何 response 所需的概率，因此后面的切片会排除它；attention 本身仍必须正确隔离样本。
 
 [`response_from_nested`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/padding.py#L194) 正是在做这个对齐：
 
@@ -128,18 +129,18 @@ for resp_len, seq_offset in zip(response_lens, offsets[1:], strict=True):
     )
 ```
 
-代入四条序列的结束位置 `[9,20,30,38]`：
+代入四条序列的结束位置 `[13,26,41,54]`：
 
 ```text
-P0_0_0：   [9 - 3 - 1 : 9 - 1]   = [ 5: 8]，3 个概率
-P17_2_0： [20 - 5 - 1 : 20 - 1] = [14:19]，5 个概率
-P42_1_0： [30 - 4 - 1 : 30 - 1] = [25:29]，4 个概率
-P85_3_0： [38 - 2 - 1 : 38 - 1] = [35:37]，2 个概率
+P0_0_0：   [13 - 7 - 1 : 13 - 1] = [ 5:12]，7 个概率
+P17_2_0： [26 - 7 - 1 : 26 - 1] = [18:25]，7 个概率
+P42_1_0： [41 - 9 - 1 : 41 - 1] = [31:40]，9 个概率
+P85_3_0： [54 - 7 - 1 : 54 - 1] = [46:53]，7 个概率
 ```
 
-`old_log_probs` 因而只有 14 个 response 位置，offsets 为 `[0,3,8,12,14]`。模型需要完整 prompt+response 才能计算条件概率，后续 PPO loss 只需要 response 对应的部分。这两种长度不同，不能用一个笼统的 `seq_len` 代替。
+`old_log_probs` 因而只有 30 个 response 位置，offsets 为 `[0,7,14,23,30]`。模型需要完整 prompt+response 才能计算条件概率，后续 PPO loss 只需要 response 对应的部分。这两种长度不同，不能用一个笼统的 `seq_len` 代替。
 
-current actor 训练时会重复相同的 forward 和对齐过程；不同之处是保留梯度，并由 [`no_padding_2_padding`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/padding.py#L97) 直接得到本次 micro-batch 的 padded response 概率，例如 `[4,5]`。形状相同的 old/current 概率才能逐 token 相除。
+current actor 训练时会重复相同的 forward 和对齐过程；不同之处是保留梯度，并由 [`no_padding_2_padding`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/padding.py#L97) 直接得到本次 micro-batch 的 padded response 概率，例如 `[4,9]`。形状相同的 old/current 概率才能逐 token 相除。
 
 ## 回到 P0：四个得分怎样变成 advantage
 
@@ -147,14 +148,14 @@ old/ref 概率都写回后，controller 的 [`_compute_advantage`](https://githu
 
 此处是算法阶段的全局矩阵，response 字段形状为 `[512,R_max]`；`R_max` 是本轮这些 response 的最大存储长度，不必等于配置的最大生成长度。controller 不需要完整词表 logits，只需要 reward、mask、uid 和相应的 log-prob 等字段。
 
-为了手算，现在从 512 行中找到 `uid=P0` 的四行，按 session 顺序单独列出。沿用 response 长度 `[3,5,4,2]`，局部演算补齐到宽度 5：
+为了手算，现在从 512 行中找到 `uid=P0` 的四行，按 session 顺序单独列出。沿用 response 长度 `[7,7,9,7]`，局部演算补齐到宽度 9：
 
 ```text
-              response_mask [4,5]       rm_scores [4,5]
-P0_0_0        1 1 1 0 0                0 0 1 0 0
-P0_1_0        1 1 1 1 1                0 0 0 0 0
-P0_2_0        1 1 1 1 0                0 0 0 1 0
-P0_3_0        1 1 0 0 0                0 0 0 0 0
+              response_mask [4,9]       rm_scores [4,9]
+P0_0_0        1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 1 0 0
+P0_1_0        1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 0 0 0
+P0_2_0        1 1 1 1 1 1 1 1 1       0 0 0 0 0 0 0 0 1
+P0_3_0        1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 0 0 0
 ```
 
 评分分别是正确 `12`、错误 `7`、正确 `12`、错误 `16`。正确性得分放在最后一个有效 response 位置；零奖励回答仍然有有效 token。不能拿 `rm_scores != 0` 充当有效位置的 mask。
@@ -165,7 +166,7 @@ P0_3_0        1 1 0 0 0                0 0 0 0 0
 scores = token_level_rewards.sum(dim=-1)
 ```
 
-它将 `[4,5]` 压成四个回答分数 `[1,0,1,0]`。随后按照 `uid` 收集同一道题的得分，计算均值和标准差；这里的 group 由身份关联，既不由相邻四行定义，也不由 GPU 编号定义。
+它将 `[4,9]` 压成四个回答分数 `[1,0,1,0]`。随后按照 `uid` 收集同一道题的得分，计算均值和标准差；这里的 group 由身份关联，既不由相邻四行定义，也不由 GPU 编号定义。
 
 ```text
 mean = (1 + 0 + 1 + 0) / 4 = 0.5
@@ -187,20 +188,20 @@ scores = scores.unsqueeze(-1) * response_mask
 ```
 
 ```text
-[4] → [4,1] → [4,5]
+[4] → [4,1] → [4,9]
 
 advantages：
- +a +a +a  0  0
- -a -a -a -a -a
- +a +a +a +a  0
- -a -a  0  0  0
+ +a +a +a +a +a +a +a  0  0
+ -a -a -a -a -a -a -a  0  0
+ +a +a +a +a +a +a +a +a +a
+ -a -a -a -a -a -a -a  0  0
 ```
 
 这样，回答级别的奖励差异变成了逐 token 的优化信号。它没有判断某一个具体 token 是否造成最终答错，而是把同一回答的相对得分赋给该回答的所有有效 action token。本例为单轮纯文本，没有工具 observation；工具场景中，属于 observation 的 response 位置也会被 `response_mask=0` 排除。
 
 V1 先经过 [`compute_advantage_for_multi_trajectories`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/ppo/v1/utils.py#L148)：它从 key 解析 `uid/session/index`，每个 session 只选最大 index 的 output 比较分数，再把得到的 scalar advantage 广播给同一 session 的 outputs。本例每个 session 只有一条 output，因此正好退化为上面的四行计算。
 
-GRPO 返回的 `returns` 与 `advantages` 相同，这是该 estimator 的输出接口，不表示这里还需要训练 critic。最终 `response_to_nested` 按原 response 长度截去 padded 尾部，把 `advantages/returns` 写回原来的 trajectory key。P0 四条的有效 advantage 共 14 个位置，之后无论 key 怎样重排，都仍能取到各自的值。
+GRPO 返回的 `returns` 与 `advantages` 相同，这是该 estimator 的输出接口，不表示这里还需要训练 critic。最终 `response_to_nested` 按原 response 长度截去 padded 尾部，把 `advantages/returns` 写回原来的 trajectory key。P0 四条的有效 advantage 共 30 个位置，之后无论 key 怎样重排，都仍能取到各自的值。
 
 若四个回答全得 1 或全得 0，中心化后都为 0，该组不贡献 GRPO policy gradient；本例仍可能有 reference KL 的梯度。若关闭标准差归一化，四个值变为 `±0.5`。若只剩一个 session，源码使用 mean=0、std=1 的特殊处理，此时已经没有真正的组内相对比较。
 
@@ -243,10 +244,10 @@ mini_batch_size_per_gpu = mini_batch_size // self.engine.get_data_parallel_size(
 | 所在位置                      | response 矩阵形状 | 行表示什么                             |
 | ----------------------------- | ----------------- | -------------------------------------- |
 | controller 计算本轮 advantage | `[512,R_max]`     | 本轮全部 trajectory                    |
-| 单独演算 P0                   | `[4,5]`           | 同题的四个 session                     |
+| 单独演算 P0                   | `[4,9]`           | 同题的四个 session                     |
 | 一个 rank 的一次 `ppo_loss`   | `[4,R_micro]`     | 该 rank 本次 forward 的四条 trajectory |
 
-教学 micro-batch 的 `R_micro=5`，但它的另外三行来自 P17、P42、P85。相同形状不意味着相同的一组数据。实际本地 `ppo_loss` 不会突然看到全局 128 条，更不会看到完整 512 条。
+教学 micro-batch 的 `R_micro=9`，但它的另外三行来自 P17、P42、P85。相同形状不意味着相同的一组数据。实际本地 `ppo_loss` 不会突然看到全局 128 条，更不会看到完整 512 条。
 
 对于每个有效 response token，vanilla policy loss 先求概率比值：
 
@@ -334,9 +335,9 @@ $$
 回到模型计算的形状，当前 micro-batch 的梯度路径为：
 
 ```text
-packed logits [1,38,V]
+packed logits [1,54,V]
   → 抽取每个已给定 next-token label 的 log-prob
-  → 提取四条 response，形成 [4,5] 概率和 loss
+  → 提取四条 response，形成 [4,9] 概率和 loss
   → mask、全局归一化 → scalar loss
   → backward：梯度沿相同的 gather / slice 回到 logits 和参数
 ```
@@ -374,7 +375,7 @@ $$
 L_{d,m}=\frac{8}{T_{global}}\sum_{t\in\text{rank }d,\text{ micro }m}\!\mathrm{mask}_t\ell_t.
 $$
 
-如果本次全局 mini-batch 有 640 个有效 response token，而某次 micro-batch 的有效 token loss 之和是 7，则该次 backward 用的标量为 `7×8/640=0.0875`。它不是 `7/14`，也不需要再除以四个 micro-batch。
+如果本次全局 mini-batch 有 640 个有效 response token，而某次 micro-batch 的有效 token loss 之和是 7，则该次 backward 用的标量为 `7×8/640=0.0875`。它不是 `7/30`，也不需要再除以四个 micro-batch。
 
 当前教学基线加载的 [FSDP YAML](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/config/engine/fsdp.yaml#L61) 设置 `use_no_sync_for_gradient_accumulation=false`，因此每个 micro-batch backward 都保留正常的梯度同步，再把贡献累积到本次 mini-batch；四次完成后才调用 optimizer。将每次同步按 DP 平均语义表示，累计结果为：
 
@@ -447,15 +448,19 @@ mini-batch 3：current=θ3 → backward → optimizer → θ4
 
 GRPO 的主线已经闭合，可以在同一份输入上比较 PPO+GAE。这需要把 `algorithm.adv_estimator` 改为 `gae`，并把基线显式关闭的 `critic.enable=false` 改为 `true`，或者恢复为 `null` 让 `need_critic` 根据 estimator 决定。只改 estimator 不会覆盖显式关闭 critic 的设置。正确启用后，训练会在 advantage 前算出 `values`，在 actor update 前增加 critic update。
 
-取 `P0_0_0` 的三个有效 response 位置，令 reward 为 `[0,0,1]`，示意 old values 为 `[0.2,0.4,0.6]`，`γ=λ=1`，末尾 bootstrap value 为 0。沿 [`compute_gae_advantage_return`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/ppo/core_algos.py#L215) 逆序计算：
+取 `P0_0_0` 的七个有效 response 位置，reward 为 `[0,0,0,0,0,0,1]`，示意 old values 为 `[0.2,0.3,0.4,0.5,0.6,0.7,0.8]`，`γ=λ=1`，末尾 bootstrap value 为 0。沿 [`compute_gae_advantage_return`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/ppo/core_algos.py#L215) 逆序计算：
 
 ```text
-t=2：delta=1+0-0.6=0.4，A2=0.4
-t=1：delta=0+0.6-0.4=0.2，A1=0.2+A2=0.6
-t=0：delta=0+0.4-0.2=0.2，A0=0.2+A1=0.8
+t=6：delta=1+0-0.8=0.2，A6=0.2
+t=5：delta=0+0.8-0.7=0.1，A5=0.1+A6=0.3
+t=4：delta=0+0.7-0.6=0.1，A4=0.1+A5=0.4
+t=3：delta=0+0.6-0.5=0.1，A3=0.1+A4=0.5
+t=2：delta=0+0.5-0.4=0.1，A2=0.1+A3=0.6
+t=1：delta=0+0.4-0.3=0.1，A1=0.1+A2=0.7
+t=0：delta=0+0.3-0.2=0.1，A0=0.1+A1=0.8
 
-未whiten的 advantages = [0.8,0.6,0.4]
-returns = advantages + old_values = [1,1,1]
+未whiten的 advantages = [0.8,0.7,0.6,0.5,0.4,0.3,0.2]
+returns = advantages + old_values = [1,1,1,1,1,1,1]
 ```
 
 源码先由未 whiten 的 advantage 得到 `returns`，再用 `masked_whiten` 标准化 actor 使用的 advantages；因此写回后的 `advantages` 不能直接与 values 相加，重新推算 returns。padding 和 observation 位置在逆序递推中会跳过，不是把 padding 当成新的环境时间步。

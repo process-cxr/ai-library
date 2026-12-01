@@ -2,7 +2,7 @@
 title: 06 Single Controller and Ray
 created: 2026-09-02
 published: 2026-09-02
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -257,7 +257,7 @@ rank 1…7：同时执行相同层级的循环，各自使用不同样本
 
 所有 rank 在同一更新序号下合计处理 `8×16=128` 条。每个 rank 总共执行 16 次训练 micro forward/backward，但只做四次 optimizer step。
 
-现在落到 rank 0 第二个 mini-batch 的第一个 micro-batch：全批下标 `16…19` 是 05 中的 `P0_0_0、P17_2_0、P42_1_0、P85_3_0`，完整序列长度为 `[9,11,10,8]`。FSDP model engine 将其转成 `[1,38]` packed 输入，用第一个 mini-batch 更新后的 `θ1` 得到 current log-prob，抽出 response 形成 `[4,5]` loss 矩阵；old log-prob 仍固定在本轮开始的 `θ0`。Ray 此时不再参与 token 维度的切片和矩阵计算；它已经把任务交给正确的进程。
+现在落到 rank 0 第二个 mini-batch 的第一个 micro-batch：全批下标 `16…19` 是 05 中的 `P0_0_0、P17_2_0、P42_1_0、P85_3_0`，完整序列长度为 `[13,13,15,13]`。FSDP model engine 将其转成 `[1,54]` packed 输入，用第一个 mini-batch 更新后的 `θ1` 得到 current log-prob，抽出 response 形成 `[4,9]` loss 矩阵；old log-prob 仍固定在本轮开始的 `θ0`。Ray 此时不再参与 token 维度的切片和矩阵计算；它已经把任务交给正确的进程。
 
 ## micro-batch 之间何时同步，何时更新参数
 
@@ -321,7 +321,7 @@ controller 的 [`_update_actor`](https://github.com/process-cxr/verl-upstream/bl
 | `compute_log_prob` | `self.actor.infer_batch`，每次 4 条做无梯度 forward       | 返回有 64 行的 model output，桥接层按 key 写回 TQ |
 | `update_actor`     | `self.actor.train_mini_batch`，本地 64→16→4，完成四次更新 | 返回聚合 metrics，模型状态保留在 worker           |
 
-对 `P0_0_0`，old forward 先产生长度 9 的全序列 log-prob，桥接层按同一个 key 写回。controller 随后取出它，按 response 长度 3 从预测位置 `[5:8]` 提取 `old_log_probs`，再写回。这个“计算结果按原 key 回到 TQ”的过程，使下一阶段不必依赖上一个 worker 的内存地址或张量行号。
+对 `P0_0_0`，old forward 先产生长度 13 的全序列 log-prob，桥接层按同一个 key 写回。controller 随后取出它，按 response 长度 7 从预测位置 `[5:12]` 提取 `old_log_probs`，再写回。这个“计算结果按原 key 回到 TQ”的过程，使下一阶段不必依赖上一个 worker 的内存地址或张量行号。
 
 因此数据流不是“controller 一直抱着全部 GPU tensor 传来传去”。controller 持有 key 和阶段顺序，在需要全局算法处理时读取必要字段；worker 围绕 key 取出计算输入、写回样本结果。参数流则由模型 engine 和专门的权重同步机制维护。
 

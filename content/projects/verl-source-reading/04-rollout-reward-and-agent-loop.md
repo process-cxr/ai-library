@@ -2,7 +2,7 @@
 title: 04 Reward and Training Batch
 created: 2026-09-02
 published: 2026-09-02
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -33,19 +33,19 @@ await self._compute_score(outputs, kwargs=kwargs)
 
 [`_compute_score`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/experimental/agent_loop/agent_loop.py#L937) 检查 `final_output.reward_score is None`，随后把 tokens 暂时装进一个 `DataProto`，发送给选中的 reward worker。使用上一章的缩尺长度，当前单输出 session 的临时张量为：
 
-| 字段             | 内容示意           | 形状    |
-| ---------------- | ------------------ | ------- |
-| `prompts`        | `p0 … p5`          | `[1,6]` |
-| `responses`      | `a0 a1 a2`         | `[1,3]` |
-| `input_ids`      | `p0 … p5 a0 a1 a2` | `[1,9]` |
-| `attention_mask` | 9 个 1             | `[1,9]` |
-| `position_ids`   | `0 … 8`            | `[1,9]` |
+| 字段             | 内容示意                       | 形状     |
+| ---------------- | ------------------------------ | -------- |
+| `prompts`        | `p0 … p5`                      | `[1,6]`  |
+| `responses`      | `a0 a1 a2 a3 a4 a5 a6`         | `[1,7]`  |
+| `input_ids`      | `p0 … p5 a0 a1 a2 a3 a4 a5 a6` | `[1,13]` |
+| `attention_mask` | 13 个 1                        | `[1,13]` |
+| `position_ids`   | `0 … 12`                       | `[1,13]` |
 
 这些张量在后处理端构建，尚不是 actor 的 GPU micro-batch。函数用 `pad_sequence` 为一个 session 的 outputs 建 batch；当前只有一条输出，所以并没有额外 pad token。`data_source`、`reward_model`、`raw_prompt`、`uid` 等非张量信息通过 `non_tensor_batch` 同时传入。
 
 这里用的是 attention mask：它说明输入序列中哪些位置是真实 token。当前单轮案例的 response 全由模型生成，因此 response 区域的 attention mask 和 `response_mask` 都是 1。到了工具调用，这两个概念就会分开：工具返回的文字是真实上下文，attention 需要看到它，policy loss 却不应把它当成模型采样的动作。
 
-## 从 `a0 a1 a2` 还原回答，再选择 GSM8K 评分规则
+## 从 `a0 … a6` 还原回答，再选择 GSM8K 评分规则
 
 reward worker 在关闭 reward model 的分支调用 [`NaiveRewardManager.run_single`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/experimental/reward_loop/reward_manager/naive.py#L34)。其关键操作依次是：
 
@@ -63,7 +63,7 @@ ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
 
 第一行意味着这个 manager 对一个 session 的多输出只依据最后一条评分。主线只有一个 output，因此选中的仍是 session 0。接着按 attention mask 取有效 response token，并通过 tokenizer decode，得到文本“`3 × 4 = 12。#### 12`”。
 
-需要注意，缩尺的 `[a0,a1,a2]` 只示意 token 位置；并没有声称这段中文文本真的编码成 3 个 token。实际评分器接收的始终是模型真实 token 序列 decode 后的字符串。
+图中的 `[a0,…,a6]` 逐项对应 01 定义的七个 response 分块，用来追踪位置。实际评分器会 decode 模型返回的真实 token IDs，而不是把这七个人工分块传给 Qwen tokenizer；评分文本仍是上面的完整回答。
 
 此时调用评分函数所需的主要参数已经完整：
 
@@ -101,7 +101,7 @@ else:
 
 NaiveRewardManager 把标量返回成 `{"reward_score": 1, "reward_extra_info": {"acc": 1}}`。如果自定义规则返回字典，则要求其中有 `score`，其余信息也会保留。结果回到 AgentLoop 后，被写入 `final_output.reward_score` 与 `final_output.extra_fields["reward_extra_info"]`。回答本身没有被改写，只增加了评分结果。
 
-## 标量 1 怎样变成 `[0,0,1]`
+## 标量 1 怎样放到 response 的最后一项
 
 评分完成后，V1 后处理继续把 `AgentLoopOutput` 转成准备存储的字段。这里真正产生 token reward 的位置是 [`AgentLoopOutput.as_dict`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/experimental/agent_loop/agent_loop.py#L114)：
 
@@ -117,29 +117,29 @@ if reward_score is not None:
     output["rm_scores"] = rm_scores
 ```
 
-session 0 的 response 长度为 3，因而先生成长度 3 的浮点零向量，再把最后一项设为 1：
+session 0 的 response 长度为 7，因而先生成长度 7 的浮点零向量，再把最后一项设为 1：
 
 ```text
-response_mask [3] = [1, 1, 1]
+response_mask [7] = [1, 1, 1, 1, 1, 1, 1]
 reward_score      = 1
-rm_scores     [3] = [0, 0, 1]
+rm_scores     [7] = [0, 0, 0, 0, 0, 0, 1]
 ```
 
 源码使用的是 `[-1]`，即当前**未 padding response 的最后一个位置**。主线单轮生成中，它也是最后一个有效 policy token。不能把这段实现推广成“寻找 response_mask 中最后一个 1”；在带 observation 的变体里，这两个位置未必相同。
 
 `rm_scores` 这个字段名也不表示一定运行了神经网络 reward model。我们刚刚只做了字符串匹配，得到的规则奖励照样写进 `rm_scores`。
 
-为了观察四条回答的关系，下面暂时把 P0 的四条 response 单独补到最大长度 5。**这是局部教学矩阵，不是前面评分 RPC 的实际 batch 形状，也不是 TQ 强制采用的存储形状。**
+为了观察四条回答的关系，下面暂时把 P0 的四条 response 单独补到最大长度 9。**这是局部教学矩阵，不是前面评分 RPC 的实际 batch 形状，也不是 TQ 强制采用的存储形状。**
 
 ```text
-                    response_mask [4,5]        rm_scores [4,5]
-P0_0_0, length 3     1 1 1 0 0                 0 0 1 0 0
-P0_1_0, length 5     1 1 1 1 1                 0 0 0 0 0
-P0_2_0, length 4     1 1 1 1 0                 0 0 0 1 0
-P0_3_0, length 2     1 1 0 0 0                 0 0 0 0 0
+                    response_mask [4,9]        rm_scores [4,9]
+P0_0_0, length 7     1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 1 0 0
+P0_1_0, length 7     1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 0 0 0
+P0_2_0, length 9     1 1 1 1 1 1 1 1 1       0 0 0 0 0 0 0 0 1
+P0_3_0, length 7     1 1 1 1 1 1 1 0 0       0 0 0 0 0 0 0 0 0
 ```
 
-第二条回答的 reward 是 0，整行 `rm_scores` 因而为 0，但它仍然有 5 个有效 token。有效长度必须由长度信息或 mask 确定，不能通过“找到 reward 的非零位置”反推。
+第二条回答的 reward 是 0，整行 `rm_scores` 因而为 0，但它仍然有 7 个有效位置。有效长度必须由长度信息或 mask 确定，不能通过“找到 reward 的非零位置”反推。
 
 把 `rm_scores` 沿最后一维求和，会恢复每条回答的分数 `[1,0,1,0]`。05 的 GRPO 将用这四个分数做组内比较，再把结果传播到有效 policy token。当前只完成了奖励的表示，还没有生成 advantage。
 
@@ -161,21 +161,21 @@ field["input_ids"] = input_ids
 field["position_ids"] = position_ids
 ```
 
-节选省略了 position ids 的调用和多模态分支；对本例纯文本，位置从 0 连续编号到 8。这里的 attention mask 是计算 position ids 的临时变量，不能据此认定后处理一定把一个同名完整 mask 字段写入 TQ。
+节选省略了 position ids 的调用和多模态分支；对本例纯文本示意，位置从 0 连续编号到 12。这里的 attention mask 是计算 position ids 的临时变量，不能据此认定后处理一定把一个同名完整 mask 字段写入 TQ。
 
 `field.update(kwargs)` 保留原始 `uid`、`session_id`、dataset 附加信息和 step。于是同一条存储记录既有回答，也有回答属于哪道题的信息。主要字段与 tag 可以分开理解：
 
 | `P0_0_0` 的 fields            | 缩尺内容与类型                  |
 | ----------------------------- | ------------------------------- |
-| `prompts` / `responses`       | `int64 [6]` / `int64 [3]`       |
-| `input_ids` / `position_ids`  | `int64 [9]` / `int64 [9]`       |
-| `response_mask` / `loss_mask` | `int64 [3]`，此处相同           |
-| `rm_scores`                   | `float32 [3] = [0,0,1]`         |
-| `rollout_log_probs`           | 若开启，`float32 [3]`           |
+| `prompts` / `responses`       | `int64 [6]` / `int64 [7]`       |
+| `input_ids` / `position_ids`  | `int64 [13]` / `int64 [13]`     |
+| `response_mask` / `loss_mask` | `int64 [7]`，此处相同           |
+| `rm_scores`                   | `float32 [7] = [0,0,0,0,0,0,1]` |
+| `rollout_log_probs`           | 若开启，`float32 [7]`           |
 | `uid` / `session_id`          | `P0` / `0`                      |
 | `extra_fields`                | reward 附加信息、生成版本与统计 |
 
-tag 则保存 `status="success"`、`prompt_len=6`、`response_len=3`、`seq_len=9`，以及 step/version 信息。`global_steps` 来自这道题进入生成流程时的 step，`min_global_steps/max_global_steps` 来自生成侧返回的权重版本。同步主线通常只有一个生成版本，但字段含义不能互换，异步时它们会成为重要差别。
+tag 则保存 `status="success"`、`prompt_len=6`、`response_len=7`、`seq_len=13`，以及 step/version 信息。`global_steps` 来自这道题进入生成流程时的 step，`min_global_steps/max_global_steps` 来自生成侧返回的权重版本。同步主线通常只有一个生成版本，但字段含义不能互换，异步时它们会成为重要差别。
 
 fields 存数据，tags 允许 controller 先查询状态、长度和版本，而不把全部 token 搬过来。最终调用是：
 
@@ -192,21 +192,25 @@ await tq.async_kv_batch_put(
 
 ## 变长存储与临时矩阵为什么会同时出现
 
-四条回答的真实长度不同，TQ 不要求它们在写入前一律补到 1024。调用端的 [`list_of_dict_to_tensordict`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/utils/tensordict_utils.py#L918) 会对同形张量 `stack`，不同长度的张量用 jagged nested tensor 表示；一次只写一个 output 时，同形判断自然成立。后续 V1 从 TQ 批量读取序列字段时，按 nested 接口取长度和内容。
+四条回答的长度可以不同，TQ 不要求它们在写入前一律补到 1024。调用端的 [`list_of_dict_to_tensordict`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/utils/tensordict_utils.py#L918) 会对同形张量 `stack`，不同长度的张量用 jagged nested tensor 表示；一次只写一个 output 时，同形判断自然成立。后续 V1 从 TQ 批量读取序列字段时，按 nested 接口取长度和内容。
 
 所以更准确的理解是“按 key 保存每条序列的内容和边界”，而不是“每次 put 必定已经构造四行 nested tensor”。当把 P0 的四条 response 组织成 jagged 表示时，可以画成：
 
 ```text
-values = [a0 a1 a2 | b0 b1 b2 b3 b4 | c0 c1 c2 c3 | d0 d1]
-offsets = [0, 3, 8, 12, 14]
-lengths = offsets[1:] - offsets[:-1] = [3, 5, 4, 2]
+values 按行分段展示，实际连续存储：
+  a0 a1 a2 a3 a4 a5 a6
+  b0 b1 b2 b3 b4 b5 b6
+  c0 c1 c2 c3 c4 c5 c6 c7 c8
+  d0 d1 d2 d3 d4 d5 d6
+offsets = [0, 7, 14, 23, 30]
+lengths = offsets[1:] - offsets[:-1] = [7, 7, 9, 7]
 ```
 
-`offsets[1]=3` 表示第一条序列结束，`offsets[2]=8` 表示第二条结束。14 是这些 response 的有效 token 总数，没有把 padding 存成第五个位置的需要。
+`offsets[1]=7` 表示第一条序列结束，`offsets[2]=14` 表示第二条结束。30 是这组示意 response 的有效位置总数；若组成四行九列的矩阵，还需要 6 个 padding 位置，变长存储无需保存这些补齐位置。
 
-同样，完整 `input_ids` 的四条长度是 `[9,11,10,8]`，对应 offsets `[0,9,20,30,38]`。两个 offsets 数组不同，因为一个只记录 response，另一个还包含 prompt。05 中从完整序列的 log-prob 提取 response 段，必须尊重这个差别。
+同样，完整 `input_ids` 的四条长度是 `[13,13,15,13]`，对应 offsets `[0,13,26,41,54]`。两个 offsets 数组不同，因为一个只记录 response，另一个还包含 prompt。05 中从完整序列的 log-prob 提取 response 段，必须尊重这个差别。
 
-算法需要规则矩阵时再调用 `to_padded_tensor()`。P0 单独演示是 `[4,5]`；实际训练批次如果包含 512 条 response，补齐形状为 `[512,R_max]`，其中 `R_max` 取决于**这次读取的整批**最大有效 response 长度。配置上限 1024、小例子的 5 和该批实际 `R_max` 是三种不同的量。
+算法需要规则矩阵时再调用 `to_padded_tensor()`。P0 单独演示是 `[4,9]`；实际训练批次如果包含 512 条 response，补齐形状为 `[512,R_max]`，其中 `R_max` 取决于**这次读取的整批**最大有效 response 长度。配置上限 1024、小例子的 9 和该批实际 `R_max` 是三种不同的量。
 
 ## P0 什么时候才能被 trainer 取走
 

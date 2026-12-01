@@ -2,7 +2,7 @@
 title: verl SFT Training Path
 created: 2026-09-03
 published: 2026-09-03
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -81,13 +81,13 @@ $$
 
 对 user message，`loss_mask` 全为 0；对 assistant message，先把 mask 置为 1，再把 assistant generation prompt 对应的前缀清零。模板里哪些结束标记被纳入目标，取决于实际 tokenizer 输出，因此不能只按人眼看到的答案文字数 token。
 
-为了与 RL 主线保持直观对应，把 P0 缩成六个上下文 token、三个 assistant target token。这里三个 target 可以理解成包含结束标记在内的教学符号，它们不是上面字符串的真实 tokenization：
+为了与 RL 主线保持直观对应，把 P0 缩成六个上下文位置、七个 assistant target 位置。这里七个 target 是与 01 中 response 符号序列对应的教学单位，不是上面字符串的真实 tokenizer 结果：
 
 ```text
-位置           0  1  2  3  4  5 | 6  7  8
-input_ids      p0 p1 p2 p3 p4 p5 | a0 a1 a2
-attention_mask 1  1  1  1  1  1 | 1  1  1
-loss_mask      0  0  0  0  0  0 | 1  1  1
+位置           0  1  2  3  4  5 | 6  7  8  9  10 11 12
+input_ids      p0 p1 p2 p3 p4 p5 | a0 a1 a2 a3 a4 a5 a6
+attention_mask 1  1  1  1  1  1 | 1  1  1  1  1  1  1
+loss_mask      0  0  0  0  0  0 | 1  1  1  1  1  1  1
 ```
 
 六个上下文位置包括 user 内容和不作为监督目标的模板前缀。模型需要通过 attention 读取这些位置，才能预测正确答案；它们不直接作为 loss target。于是 `attention_mask` 与 `loss_mask` 可以在同一位置取不同值，两者分别回答“能否作为上下文参与计算”和“该 token 是否承担监督目标”。
@@ -102,21 +102,21 @@ loss_mask      0  0  0  0  0  0 | 1  1  1
 
 [`SFTTensorCollator`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/utils/dataset/dataset_utils.py#L32) 将一个 rank 的 16 条记录组成 nested tensor。接下来固定 micro-batch size=4，把它分成四组。选取包含 P0 的一组，另外三条是不同问题 P1、P2、P3 的监督记录，并不是 P0 的另外三次 rollout。
 
-假设这四条教学序列的上下文都是 6 个 token，target 长度为 `[3,2,4,1]`：
+假设包含 P0 的四条教学序列上下文都是 6 个位置，target 长度为 `[7,2,4,1]`：
 
 ```text
 样本              P0          P1          P2           P3
-完整长度           9           8          10            7
-有效 target 数     3           2           4            1
+完整长度          13           8          10            7
+有效 target 数     7           2           4            1
 
-input_ids.values()：共 34 个 token
-input_ids.offsets()：[0,9,17,27,34]
+input_ids.values()：共 38 个 token
+input_ids.offsets()：[0,13,21,31,38]
 
-loss_mask.values()：同样 34 个位置，其中 10 个值为 1
+loss_mask.values()：同样 38 个位置，其中 14 个值为 1
 position_ids：各样本内部从 0 开始
 ```
 
-FSDP remove-padding 路径会把这个 micro-batch 的 token 输入整理为 `[1,34]`，student logits 的概念形状为 `[1,34,V]`。这里 V 是词表大小，34 是完整输入的有效 token 数，10 才是最终参与 loss 的 token 数。
+FSDP remove-padding 路径会把这个 micro-batch 的 token 输入整理为 `[1,38]`，student logits 的概念形状为 `[1,38,V]`。这里 V 是词表大小，38 是完整输入的有效 token 数，14 才是最终参与 loss 的 token 数。
 
 物理上拼成一行，并不允许 P1 看到 P0 的内容。变长 attention 必须根据序列边界隔开不同样本；源码会保留各样本重置的 position IDs，并按模型实现传递或构造所需的序列长度信息。把 flatten 后的 token 直接按一段普通长文本做 attention，会改变监督问题本身。
 
@@ -129,11 +129,11 @@ P0 的第一个目标 token 为 `a0`，它位于 `input_ids[6]`。因果语言�
 这个关系可以逐列展开：
 
 ```text
-当前位置          0   1   2   3   4   5   6   7   8
-input_ids         p0  p1  p2  p3  p4  p5  a0  a1  a2
-预测目标          p1  p2  p3  p4  p5  a0  a1  a2  无监督目标
-原 loss_mask      0   0   0   0   0   0   1   1   1
-左移后的 mask     0   0   0   0   0   1   1   1   0
+当前位置          0   1   2   3   4   5   6   7   8   9   10  11  12
+input_ids         p0  p1  p2  p3  p4  p5  a0  a1  a2  a3  a4  a5  a6
+预测目标          p1  p2  p3  p4  p5  a0  a1  a2  a3  a4  a5  a6  无监督目标
+原 loss_mask      0   0   0   0   0   0   1   1   1   1   1   1   1
+左移后的 mask     0   0   0   0   0   1   1   1   1   1   1   1   0
 ```
 
 engine 用左移后的输入 token IDs 抽取 next-token log-prob，[`sft_loss`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/losses.py#L28) 则对 mask 做相同方向的移动。以下是 no-padding 分支的关键代码节选：
@@ -148,7 +148,7 @@ loss = -masked_sum(log_prob_flatten, loss_mask_flatten) / batch_num_tokens * dp_
 
 在前面的四条 packed 样本中，`torch.roll` 会把下一条样本的第一个 mask 移到上一条的最后位置。正常对话样本从非监督上下文开始，该值为 0，因此跨样本边界上的预测不会进入 loss；整个 packed 末尾回卷到起点也是同样的处理。attention 边界与 loss mask 仍是两套不同的保证：前者阻止读到另一条样本，后者阻止训练一个跨样本的 next-token target。
 
-假设 P0 三个目标位置的 log-prob 分别为 `[-0.2,-0.7,-0.1]`，其负对数似然总和为 1.0。如果只评估 P0 这一个样本，token mean loss 是 `1.0 / 3`。但实际训练不能在每条样本或每个 micro-batch 内各自取平均后简单相加，因为各组有效 target 数量不同。
+假设 P0 七个目标位置的 log-prob 分别为 `[-0.2,-0.7,-0.1,-0.3,-0.25,-0.15,-0.3]`，其负对数似然总和为 2.0。如果只评估 P0 这一个样本，token mean loss 是 `2.0 / 7`。但实际训练不能在每条样本或每个 micro-batch 内各自取平均后简单相加，因为各组有效 target 数量不同。
 
 ## 从一个 token 的 loss 到八卡的一次 optimizer update
 
@@ -157,10 +157,10 @@ loss = -masked_sum(log_prob_flatten, loss_mask_flatten) / batch_num_tokens * dp_
 为了演算，设八个 rank 合计有 1024 个有效 target token。这个数字是假设的监督 token 数，不是模型的序列长度上限。前面 P0 对其所在 rank 的 backward loss 的贡献为：
 
 $$
-\frac{1.0}{1024}\times8=0.0078125.
+\frac{2.0}{1024}\times8=0.015625.
 $$
 
-这里乘 DP size 是为补偿随后 DP 梯度平均的缩放。八个 rank 的梯度平均后，P0 对全局 token mean 目标的贡献就回到 `1.0 / 1024`。每个 micro-batch 使用同一全局分母，因此切成几块不会把长回答和短回答人为赋予同样的权重。
+这里乘 DP size 是为补偿随后 DP 梯度平均的缩放。八个 rank 的梯度平均后，P0 对全局 token mean 目标的贡献就回到 `2.0 / 1024`。每个 micro-batch 使用同一全局分母，因此切成几块不会把长回答和短回答人为赋予同样的权重。
 
 对本页固定配置，一次更新的完整算术为：
 

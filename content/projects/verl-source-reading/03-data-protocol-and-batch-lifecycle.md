@@ -2,7 +2,7 @@
 title: 03 From Prompts to Trajectories
 created: 2026-09-02
 published: 2026-09-02
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -15,7 +15,7 @@ tags:
 
 上一章结束时，trainer 已经取出 128 道题，为它们分配 `uid`，并把整批 prompt 交给 AgentLoopManager。TransferQueue 中的 `P0` 还只是一个标记为 `pending` 的 prompt key，没有回答，也没有训练用的 reward。
 
-这一章让 P0 真正生成回答。我们依次进入接收 prompt 的 Ray worker、四个独立 session、负责 tokenization 的 AgentLoop，再跟着一次请求走到 vLLM，最后拿回 `AgentLoopOutput`。到章末，P0 已经有四条长度不同的回答；下一章再给它们评分并组成训练批次。
+这一章让 P0 真正生成回答。我们依次进入接收 prompt 的 Ray worker、四个独立 session、负责 tokenization 的 AgentLoop，再跟着一次请求走到 vLLM，最后拿回 `AgentLoopOutput`。到章末，P0 已经有四条长度不全相同的回答；下一章再给它们评分并组成训练批次。
 
 继续使用 [[projects/verl-source-reading/01-sync-grpo-run-overview|01 Sync GRPO Run Overview]] 中的固定案例：两台机器，每台 4 张 GPU；rollout 使用 vLLM，`TP=2、DP=1、PP=1`，共 4 个生成副本；actor 使用 FSDP，训练 DP 为 8。`train_batch_size=128`、`rollout.n=4`。这里的调用和字段来自固定源码 revision；回答内容与小矩阵是教学构造，没有进行这套多机训练。
 
@@ -193,13 +193,15 @@ rollout replica 数量           = 8 / 2 = 4
 
 在 [`vLLMAsyncServer.generate`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/rollout/vllm_rollout/vllm_async_server.py#L585) 中，prompt token 被装进 `TokensPrompt`，采样配置被装进 `SamplingParams`，然后交给引擎。server 依据剩余上下文空间限制 `max_tokens`；本例 response 上限为 1024，但上限不是实际生成长度。
 
-假设 session 0 返回文本“`3 × 4 = 12。#### 12`”。继续采用缩尺示意，把其生成 token 画成三个位置：
+假设 session 0 返回文本“`3 × 4 = 12。#### 12`”。继续采用与 01 一致的符号位置示意，把它画成七个 response 位置：
 
 ```text
-TokenOutput.token_ids     [a0, a1, a2]            长度 3
-TokenOutput.log_probs     [ℓ0, ℓ1, ℓ2]            若开启，长度同为 3
+TokenOutput.token_ids     [a0, a1, a2, a3, a4, a5, a6]  长度 7
+TokenOutput.log_probs     [ℓ0, ℓ1, ℓ2, ℓ3, ℓ4, ℓ5, ℓ6]  若开启，长度同为 7
 TokenOutput.extra_fields  包含生成时的 global_steps 等信息
 ```
+
+这里 `a0…a6` 依次对应 `3、×、4、=、12。、####、12`。每个位置都能在回答中找到；真实运行中的 list 则保存 tokenizer 产生的整数 ID，长度须按实际输出读取。
 
 `ℓj` 是生成服务对实际采样 token 给出的 log-prob。它不会因为这个 session 的答案正确就变大，也不是 reward。后面训练端还会重算 `old_log_probs`；这两个概率来源的区别留到 05 展开。
 
@@ -217,14 +219,14 @@ merged_token_ids = list(runtime_token_ids) + list(assistant_token_ids)
 
 ```text
 合并前 runtime tokens     p0 p1 p2 p3 p4 p5                 长度 6
-新生成 assistant tokens                     a0 a1 a2       长度 3
-合并后 runtime tokens     p0 p1 p2 p3 p4 p5 a0 a1 a2       长度 9
+新生成 assistant tokens                     a0 a1 a2 a3 a4 a5 a6       长度 7
+合并后 runtime tokens     p0 p1 p2 p3 p4 p5 a0 a1 a2 a3 a4 a5 a6       长度 13
 
-response_mask                                1  1  1       长度 3
-response_logprobs                           ℓ0 ℓ1 ℓ2       长度 3
+response_mask                                1  1  1  1  1  1  1       长度 7
+response_logprobs                           ℓ0 ℓ1 ℓ2 ℓ3 ℓ4 ℓ5 ℓ6       长度 7
 ```
 
-mask 没有为六个 prompt token 分配位置，它只覆盖 response 区域。三个 1 表示三个位置都是模型生成的 action。稍后补齐矩阵时产生的 padding 不应参与 loss；在工具场景，环境返回的 observation 也不应作为模型采样的 action。两者都需要 mask，但原因不同。
+mask 没有为六个 prompt token 分配位置，它只覆盖 response 区域。七个 1 表示七个位置都是模型生成的 action。稍后补齐矩阵时产生的 padding 不应参与 loss；在工具场景，环境返回的 observation 也不应作为模型采样的 action。两者都需要 mask，但原因不同。
 
 Continuous Token 在本例看起来只是拼接，仍然有必要从这里认识它：后续工具调用会在已经生成的 token 后追加非 assistant 内容，有些模型还需要补边界 token。如果重新把整段对话 decode 再 encode，既有 token 可能变化，已记录的采样概率就会失去原来的对应位置。工具路径怎样保持对齐，见 [[projects/verl-source-reading/11-agentic-rl-extension|11 Agentic RL Extension]]。
 
@@ -237,29 +239,29 @@ response_ids = merge_result.token_ids[-len(response_mask):] if response_mask els
 prompt_ids = merge_result.token_ids[:len(merge_result.token_ids) - len(response_mask)]
 ```
 
-在本例中是从长度 9 的序列中取出最后 3 个位置，得到 `[a0,a1,a2]`；前 6 个位置恢复为 prompt。随后创建 `AgentLoopOutput`，将 response、mask 和可选 log-probs 同步裁剪到 `response_length` 上限：
+在本例中是从长度 13 的序列中取出最后 7 个位置，得到 `[a0,a1,a2,a3,a4,a5,a6]`；前 6 个位置恢复为 prompt。随后创建 `AgentLoopOutput`，将 response、mask 和可选 log-probs 同步裁剪到 `response_length` 上限：
 
-| session 0 的输出字段 | 缩尺示意内容         | 下一步为何需要                             |
-| -------------------- | -------------------- | ------------------------------------------ |
-| `prompt_ids`         | `[p0,…,p5]`          | 与回答拼成训练模型输入                     |
-| `response_ids`       | `[a0,a1,a2]`         | decode 评分，也作为预测目标                |
-| `response_mask`      | `[1,1,1]`            | 指出哪些 response 位置参与 policy loss     |
-| `response_logprobs`  | `[ℓ0,ℓ1,ℓ2]`，若开启 | 保留 rollout 概率，与训练端计算比较        |
-| `reward_score`       | 尚未计算             | 下一章由规则函数产生                       |
-| `num_turns`          | `2`                  | 单轮路径固定记为一次 user 与一次 assistant |
-| `extra_fields`       | 版本与生成统计等     | 后续状态检查和指标计算                     |
+| session 0 的输出字段 | 缩尺示意内容        | 下一步为何需要                             |
+| -------------------- | ------------------- | ------------------------------------------ |
+| `prompt_ids`         | `[p0,…,p5]`         | 与回答拼成训练模型输入                     |
+| `response_ids`       | `[a0,…,a6]`         | decode 评分，也作为预测目标                |
+| `response_mask`      | `[1,1,1,1,1,1,1]`   | 指出哪些 response 位置参与 policy loss     |
+| `response_logprobs`  | `[ℓ0,…,ℓ6]`，若开启 | 保留 rollout 概率，与训练端计算比较        |
+| `reward_score`       | 尚未计算            | 下一章由规则函数产生                       |
+| `num_turns`          | `2`                 | 单轮路径固定记为一次 user 与一次 assistant |
+| `extra_fields`       | 版本与生成统计等    | 后续状态检查和指标计算                     |
 
 这里的字段主体仍是 Python list。不能在这个阶段写成“全局 response tensor 形状 `[512,1024]`”：其他 session 可能还没生成完，每条 response 长度也不同，而且 V1 不要求先把全局回答补齐后才写入 TQ。
 
-把视野拉回 P0 的四个 session，教学中使用下面四条回答。长度列继续是人工缩尺，**不对应这些文本的实际 tokenizer 结果**：
+把视野拉回 P0 的四个 session，长度沿用 01 表中明确列出的符号分块。三条短算式各占 7 格，长算式占 9 格；以下数字表示这些教学位置的数量：
 
-| 后续 trajectory key | 回答文本                  | 示意 response 长度 |
-| ------------------- | ------------------------- | -----------------: |
-| `P0_0_0`            | `3 × 4 = 12。#### 12`     |                  3 |
-| `P0_1_0`            | `3 + 4 = 7。#### 7`       |                  5 |
-| `P0_2_0`            | `4 + 4 + 4 = 12。#### 12` |                  4 |
-| `P0_3_0`            | `4 × 4 = 16。#### 16`     |                  2 |
+| 后续 trajectory key | 回答文本                  | response 符号位置数 |
+| ------------------- | ------------------------- | ------------------: |
+| `P0_0_0`            | `3 × 4 = 12。#### 12`     |                   7 |
+| `P0_1_0`            | `3 + 4 = 7。#### 7`       |                   7 |
+| `P0_2_0`            | `4 + 4 + 4 = 12。#### 12` |                   9 |
+| `P0_3_0`            | `4 × 4 = 16。#### 16`     |                   7 |
 
 每条回答返回后，会立即进入自己那次 `_agent_loop_postprocess`；它不需要等 P0 的四条回答都返回才开始评分。外层 `_run_prompt` 仍然等待全部 session 完成，包括各自的后处理和写回。
 
-[[projects/verl-source-reading/04-rollout-reward-and-agent-loop|04 Reward and Training Batch]] 从这个精确位置接续：`AgentLoopWorkerTQ._agent_loop_postprocess` 已经收到 session 0 的 output，正要执行 `await self._compute_score(outputs, kwargs=kwargs)`。那段文字回答会先变成分数 `1`，再变成 `[0,0,1]` 的 token reward，最终连同原始 `uid=P0` 写入 `P0_0_0`。
+[[projects/verl-source-reading/04-rollout-reward-and-agent-loop|04 Reward and Training Batch]] 从这个精确位置接续：`AgentLoopWorkerTQ._agent_loop_postprocess` 已经收到 session 0 的 output，正要执行 `await self._compute_score(outputs, kwargs=kwargs)`。那段文字回答会先变成分数 `1`，再变成 `[0,0,0,0,0,0,1]` 的 response reward，最终连同原始 `uid=P0` 写入 `P0_0_0`。

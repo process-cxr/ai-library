@@ -2,7 +2,7 @@
 title: 12 On-Policy Distillation and MOPD
 created: 2026-10-09
 published: 2026-10-09
-modified: 2026-11-03
+modified: 2026-11-30
 type: project
 status: growing
 tags:
@@ -20,6 +20,8 @@ P0 的四条回答经过规则评分后得到了 `[1,0,1,0]`。在 [[projects/ve
 
 以下调用和字段均对应固定源码 [`5b79827b04cee6e4b7b5ff737e047f1d72d50433`](https://github.com/process-cxr/verl-upstream/tree/5b79827b04cee6e4b7b5ff737e047f1d72d50433)。数字用于手算和追踪，没有执行完整的多 GPU 蒸馏训练。
 
+本节还承接第 11 节的工具 trajectory。teacher 不会把 student 的回答改写成自己的答案；它读取 student 实际走过的完整序列，包括工具 observation，然后对这些已有 token 做 prompt log-prob forward。真正参与 distillation loss 的仍由 student `response_mask` 决定，所以工具 observation 可以出现在 teacher 的输入和输出张量中，却不会成为 student 的 policy/distillation 目标。
+
 ## P0 的回答保留下来，监督信号增加一条来源
 
 沿用 [[projects/verl-source-reading/01-sync-grpo-run-overview|01 Sync GRPO Run Overview]] 的问题：
@@ -35,7 +37,7 @@ P0 的四条回答经过规则评分后得到了 `[1,0,1,0]`。在 [[projects/ve
 | `P0_2_0`   | `4 + 4 + 4 = 12。#### 12` |        1 |
 | `P0_3_0`   | `4 × 4 = 16。#### 16`     |        0 |
 
-这里的 `P0` 是实际 UUID 的简写。后面的图仍将 prompt 长度缩为 6、四条 response 长度缩为 `[3,5,4,2]`；这些是符号序列的长度，不是上面中文字符串的 tokenizer 结果。
+这里的 `P0` 是实际 UUID 的简写。后面的图使用与 01 相同的符号序列：prompt 长度为 6，四条 response 长度为 `[7,7,9,7]`，完整序列长度为 `[13,13,15,13]`。这些是符号位置，不是 Qwen3-4B tokenizer 的实测 token。
 
 以第二条错误回答为例，teacher 接收到的是这条回答实际访问过的前缀。它可以对“已经写出 `3 +` 以后，下一个 token 为 `4`”的概率评分。teacher 没有先把错误前缀改成 `3 ×`，也没有用自己的完整解答替换这条 trajectory。OPD 中的 on-policy 首先体现在这些状态由 student rollout 产生；在同一批样本上进行多次更新时，仍需要区分采样时的 student 和正在更新的 student。
 
@@ -144,27 +146,40 @@ V1 的 [`_agent_loop_postprocess`](https://github.com/process-cxr/verl-upstream/
 对于 `P0_1_0`，符号缩尺后的请求可以写成：
 
 ```text
-prompt_ids：   [p0 p1 p2 p3 p4 p5]             长度 6
-response_ids： [b0 b1 b2 b3 b4]                长度 5
+prompt_ids：   [p0 p1 p2 p3 p4 p5]                     长度 6
+response_ids： [b0 b1 b2 b3 b4 b5 b6]                 长度 7
 
-sequence_ids： [p0 p1 p2 p3 p4 p5 b0 b1 b2 b3 b4]
-                                                  长度 11
+sequence_ids： [p0 p1 p2 p3 p4 p5 b0 b1 b2 b3 b4 b5 b6]
+                                                        长度 13
 ```
 
-[`compute_teacher_logprobs_single`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/experimental/teacher_loop/teacher_manager.py#L116) 将这 11 个已有 token 作为 `prompt_ids` 交给 teacher server。请求参数包含 `max_tokens=1`、`temperature=1.0`、`detokenize=false`，以及 `prompt_logprobs`。接口会额外生成一个 token，但训练使用的是已有输入序列的 prompt log-prob，额外生成的 token 不会替换 student response。
+[`compute_teacher_logprobs_single`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/experimental/teacher_loop/teacher_manager.py#L116) 将这 13 个示意位置对应的 token 作为 `prompt_ids` 交给 teacher server。请求参数包含 `max_tokens=1`、`temperature=1.0`、`detokenize=false`，以及 `prompt_logprobs`。接口会额外生成一个 token，但训练使用的是已有输入序列的 prompt log-prob，额外生成的 token 不会替换 student response。
 
 使用 sampled-token estimator 时，`prompt_logprobs=0`，每个位置取 student 已选 token 的一个概率；使用 top-k loss 时，参数为 K，每个位置取 teacher 的 K 个候选 token 及其概率。teacher 的上下文上限因此要覆盖 `max_prompt_length + max_response_length + 1`。主线的两个上限都是 1024，对 teacher 就至少需要 2049 个位置。
 
 这里还有一个容易错一位的细节。vLLM 最初返回的第 i 项表示第 i 个输入 token 在此前上下文下的概率，而模型第 i 个 hidden state 预测的是第 i+1 个 token。verl 的 [`extract_prompt_logprobs`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/rollout/vllm_rollout/utils.py#L527) 去掉第一项，并在最后补一行 dummy，使 teacher 结果与 student 的预测位置对齐：
 
 ```text
-存储行      0       1       …       5       6       …       9       10
-当前输入    p0      p1      …       p5      b0      …       b3      b4
-预测目标    p1      p2      …       b0      b1      …       b4      dummy
-监督区域                           └───── response ───────┘
+存储行      0       1       …       5       6       …       11      12
+当前输入    p0      p1      …       p5      b0      …       b5      b6
+预测目标    p1      p2      …       b0      b1      …       b6      dummy
+监督区域                           └──────── response ────────┘
 ```
 
-这时 `teacher_ids` 和 `teacher_logprobs` 的形状都是 `[11,1]` 或 `[11,K]`，覆盖完整序列的预测位置。manager 中的断言也要求第一维等于 `len(sequence_ids)`；不能因局部注释写了 response length，就把它理解成 `[5,K]`。
+这时 `teacher_ids` 和 `teacher_logprobs` 的形状都是 `[13,1]` 或 `[13,K]`，覆盖完整序列的预测位置。manager 中的断言也要求第一维等于 `len(sequence_ids)`；不能因局部注释写了 response length，就把它理解成 `[7,K]`。
+
+如果 student 采用第 11 节的计算器交互，形状关系只是在 response 中多出 observation 区域。沿用 `prompt=6`、assistant tool call `=3`、tool observation `=2`、最终 assistant answer `=7` 的教学符号：
+
+```text
+student prompt_ids       [6]
+student response_ids     [12] = assistant(3) + tool(2) + assistant(7)
+student response_mask    [12] = 1 1 1 | 0 0 | 1 1 1 1 1 1 1
+teacher sequence_ids     [18] = prompt(6) + response(12)
+teacher_logprobs         [18,1] 或 [18,K]
+teacher_ids              [18,1] 或 [18,K]
+```
+
+teacher 会对 18 个输入位置都产生对齐后的预测信息；后续 `no_padding_2_padding()` 再从完整序列中切出 response 区域，得到 `[1,12]` 或 `[1,12,K]`。loss 聚合使用 `[1,12]` 的 `response_mask`，因此 tool observation 对应的两列被屏蔽。这里的屏蔽发生在 student 训练端，不是 teacher server 只返回 assistant token。
 
 ## 两个新字段怎样跟着原来的 trajectory 进入训练
 
@@ -175,27 +190,48 @@ teacher 返回后，`AgentLoopOutput.extra_fields` 增加 `teacher_ids`、`teach
 为了观察布局变化，暂时把 P0 的四条回答放在一个演算批中。实际负载均衡和 DP 分发可能把它们分开，并不保证四条都位于同一个 micro-batch。
 
 ```text
-完整序列长度：6 + [3,5,4,2] = [9,11,10,8]
+完整序列长度：6 + [7,7,9,7] = [13,13,15,13]
 
 teacher_logprobs 的逐行张量：
-  [9,K]、[11,K]、[10,K]、[8,K]
+  [13,K]、[13,K]、[15,K]、[13,K]
 
 组成 nested tensor：
-  values  [38,K]
-  offsets [0,9,20,30,38]
+  values  [54,K]
+  offsets [0,13,26,41,54]
 
 FSDP、SP=1 的 top-k 计算：
-  teacher values → [1,38,K]
-  student logits → [1,38,V]
-  token loss     → [1,38]
+  teacher values → [1,54,K]
+  student logits → [1,54,V]
+  token loss     → [1,54]
 
 截取 response 预测位置并补齐：
-  [4,5]，再使用 response_mask 聚合
+  [4,9]，再使用 response_mask 聚合
 ```
 
-这里 V 是 student vocabulary size。完整序列的 token 数为 38，四条 response 的有效 token 总数为 14；这两个数对应不同阶段，不能互换。`no_padding_2_padding` 会按每条序列的长度，从 `prompt_length - 1` 开始取预测 response 所需的位置，排除末尾 dummy，然后才形成 response 对齐的矩阵。
+这里 V 是 student vocabulary size。完整序列的 token 数为 54，四条 response 的有效 token 总数为 30；这两个数对应不同阶段，不能互换。`no_padding_2_padding` 会按每条序列的长度，从 `prompt_length - 1` 开始取预测 response 所需的位置，排除末尾 dummy，然后才形成 response 对齐的矩阵。
 
 teacher 返回的 token ID 会直接用于 student vocabulary 的索引。因而 teacher 与 student 需要兼容的 token ID 语义；“同属语言模型”并不足以保证兼容。当前链路没有自动把任意两种 tokenizer 的概率分布映射到同一词表。
+
+## V1 中 teacher 字段怎样进入 actor loss
+
+V1 的执行顺序可以沿一条 `P0_1_0` 记录完整写出：
+
+```text
+ToolAgent / single-turn AgentLoop 完成 student rollout
+  → _agent_loop_postprocess 计算 reward
+  → _compute_teacher_logprobs 读取 student prompt+response
+  → teacher_ids / teacher_logprobs 写入同一个 trajectory key
+  → ReplayBuffer.sample 返回 key
+  → _compute_old_log_prob、ref、advantage 按原 PPO/GRPO 路径执行
+  → _update_actor 写入 distillation_use_topk / distillation_only
+  → actor engine 读取 teacher fields，执行 distillation_ppo_loss
+```
+
+这里 teacher 概率在采样完成后就被固定存下来了；actor update 期间只重新计算当前 student logits/log-probs。`trainer.v1.trainer_base.PPOTrainer._update_actor()` 会把全局 mini-batch、epoch、`distillation_use_topk` 和 `distillation_only` 放入 `batch.extra_info`，再由 `TrainingWorker` 在启用 distillation 时选择 `distillation_ppo_loss` 而不是普通 `ppo_loss`。[`V1 _update_actor()`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/trainer/ppo/v1/trainer_base.py#L1734-L1773) [`TrainingWorker` 的 loss 选择](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/engine_workers.py#L590-L646)
+
+在进入模型 engine 前，`left_right_2_no_padding()` 根据 attention mask 把 `input_ids`、position ids、teacher ids 和 teacher log-probs 变成相同的 jagged/nested 序列布局；`loss_mask` 仍来自 student 的 `response_mask`。因此 teacher 的完整序列第一维可以是 13 或 18，但 actor micro-batch 中的有效 token values 会按照每条样本自己的 sequence length 拼接。[`left_right_2_no_padding()`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/padding.py#L35-L94)
+
+如果开启 top-k，FSDP 或 Megatron engine 会在 logits processor 中使用 teacher ids/log-probs 计算每个 token 的 distillation loss；如果是 `k1`、`k2`、`k3` 等 sampled-token estimator，则先从 student 与 teacher 的对齐 log-prob 得到 `[batch, response_length]` 的逐 token loss，再由 distillation loss 决定直接监督还是转成 policy-gradient advantage。teacher 字段的存储格式相同，变化发生在 loss 解释方式。
 
 ## `k1` 怎样在一个 token 上变成更新信号
 

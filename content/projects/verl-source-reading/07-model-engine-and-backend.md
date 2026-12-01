@@ -2,7 +2,7 @@
 title: 07 Model Engine and Backend
 created: 2026-09-02
 published: 2026-09-02
-modified: 2026-11-03
+modified: 2026-11-05
 type: project
 status: growing
 tags:
@@ -16,7 +16,7 @@ tags:
 
 06 已经把 512 个 trajectory key 分发到八个 actor DP rank。rank 0 取得其中 64 条，分成四个本地 mini-batch，每个 16 条。现在进入第二个 mini-batch：P0 的第一条回答 `P0_0_0` 位于它的第一行，准备与其他三条回答一起做 forward。
 
-这一章继续沿着这四条数据深入：模型为什么能接收 `[1,38]` 的 packed 输入，又不会让四个样本互相看见；参数只有一部分常驻本卡时，完整的 Transformer 层怎样计算；四次 backward 怎样形成一次更新。主线仍是 [[projects/verl-source-reading/01-sync-grpo-run-overview|01 的两机八卡案例]]，采用 FSDP1、SP=1、静态 micro-batch=4、remove-padding，未启用 fused LM-head、LoRA 或 teacher。
+这一章继续沿着这四条数据深入：模型为什么能接收 `[1,54]` 的 packed 输入，又不会让四个样本互相看见；参数只有一部分常驻本卡时，完整的 Transformer 层怎样计算；四次 backward 怎样形成一次更新。主线仍是 [[projects/verl-source-reading/01-sync-grpo-run-overview|01 的两机八卡案例]]，采用 FSDP1、SP=1、静态 micro-batch=4、remove-padding，未启用 fused LM-head、LoRA 或 teacher。
 
 源码固定在提交 `5b79827b04cee6e4b7b5ff737e047f1d72d50433`。文中的短序列、rank 排列和参数版本用于推演同一次训练，不是集群运行记录；PyTorch、Transformers 和 FlashAttention 内部的通信与 kernel 尚未通过 GPU trace 验证。
 
@@ -108,18 +108,18 @@ backward 得到各 rank 对自己样本的梯度贡献。FSDP 将对应梯度归
 
 | 行  | trajectory key | prompt token 数 | response token 数 | 合计 |
 | --- | -------------- | --------------: | ----------------: | ---: |
-| 0   | `P0_0_0`       |               6 |                 3 |    9 |
-| 1   | `P17_2_0`      |               6 |                 5 |   11 |
-| 2   | `P42_1_0`      |               6 |                 4 |   10 |
-| 3   | `P85_3_0`      |               6 |                 2 |    8 |
+| 0   | `P0_0_0`       |               6 |                 7 |   13 |
+| 1   | `P17_2_0`      |               6 |                 7 |   13 |
+| 2   | `P42_1_0`      |               6 |                 9 |   15 |
+| 3   | `P85_3_0`      |               6 |                 7 |   13 |
 
-四条完整序列共有 38 个 token，只有 14 个 response token 参与本例 loss。`N` 则覆盖所有八个 rank 的整个 mini-batch，不能用 38 或 14 替代。其他 124 条 trajectory 的长度没有逐条指定，因此这里保留 `N`，不伪造一个全局 token 总数。
+四条完整序列共有 54 个 token，只有 30 个 response token 参与本例 loss。`N` 则覆盖所有八个 rank 的整个 mini-batch，不能用 54 或 30 替代。其他 124 条 trajectory 的长度没有逐条指定，因此这里保留 `N`，不伪造一个全局 token 总数。
 
 [`forward_step`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/engine/fsdp/transformer_impl.py#L1545) 将当前 micro-batch 移到计算设备，再调用 `prepare_model_inputs`。jagged 输入原本是：
 
 ```text
-values：  [第0条9个token | 第1条11个token | 第2条10个token | 第3条8个token]
-offsets： [0, 9, 20, 30, 38]
+values：  [第0条13个token | 第1条13个token | 第2条15个token | 第3条13个token]
+offsets： [0, 13, 26, 41, 54]
 ```
 
 remove-padding 分支直接执行：
@@ -129,7 +129,7 @@ input_ids_rmpad = input_ids.values().unsqueeze(0)
 position_ids_rmpad = position_ids.values().unsqueeze(0)
 ```
 
-得到 `input_ids: [1,38]` 和 `position_ids: [1,38]`。若按四行补到最长序列 11，会得到 `[4,11]`，其中 6 个位置只是 padding；当前路径避免这些位置参与模型计算。本例 SP=1、`pad_to_length=false`，没有额外切分或 bucket 补齐。
+得到 `input_ids: [1,54]` 和 `position_ids: [1,54]`。若按四行补到最长序列 15，会得到 `[4,15]`，其中 6 个位置只是 padding；当前路径避免这些位置参与模型计算。本例 SP=1、`pad_to_length=false`，没有额外切分或 bucket 补齐。
 
 ## 四条序列拼在一行，attention 怎样保持隔离
 
@@ -143,11 +143,11 @@ model_inputs = {
 }
 ```
 
-但这不是一段长度 38 的普通连续文本。每条样本的 `position_ids` 都从 0 开始：
+但这不是一段长度 54 的普通连续文本。每条样本的 `position_ids` 都从 0 开始：
 
 ```text
-packed 下标： 0 …… 8 | 9 ………… 19 | 20 ……… 29 | 30 …… 37
-position：   0 …… 8 | 0 ………… 10 |  0 ………  9 |  0 ……  7
+packed 下标： 0 ………… 12 | 13 ………… 25 | 26 ………… 40 | 41 ………… 53
+position：   0 ………… 12 | 0 ………… 12 |  0 ………… 14 |  0 ………… 12
 样本：        P0      P17           P42          P85
 ```
 
@@ -156,23 +156,23 @@ position：   0 …… 8 | 0 ………… 10 |  0 ………  9 |  0 ……  7
 本例 SP=1，wrapper 中的 Ulysses all-to-all 分支不执行。此时起作用的是 FlashAttention 对 packed 序列边界的识别。兼容的 Transformers 变长路径根据 position 的重置点得到各段起点，加上终点后，可将本例表示为：
 
 ```text
-cu_seqlens_q = cu_seqlens_k = [0, 9, 20, 30, 38]
-各段长度 = [9, 11, 10, 8]
-max_seqlen_q = max_seqlen_k = 11
+cu_seqlens_q = cu_seqlens_k = [0, 13, 26, 41, 54]
+各段长度 = [13, 13, 15, 13]
+max_seqlen_q = max_seqlen_k = 15
 ```
 
-这些边界告诉 varlen attention：query/key 的 `[0:9]` 是第一条，`[9:20]` 是第二条，依此类推。每段内部再执行 causal attention。允许关系相当于下面的分块矩阵，其中 `C_n` 表示一个 `n×n` 的 causal 下三角块，`×` 表示整块禁止访问：
+这些边界告诉 varlen attention：query/key 的 `[0:13]` 是第一条，`[13:26]` 是第二条，依此类推。每段内部再执行 causal attention。允许关系相当于下面的分块矩阵，其中 `C_n` 表示一个 `n×n` 的 causal 下三角块，`×` 表示整块禁止访问：
 
 ```text
             keys
             P0     P17     P42     P85
-query P0    C_9     ×       ×       ×
-      P17    ×     C_11     ×       ×
-      P42    ×      ×      C_10     ×
-      P85    ×      ×       ×      C_8
+query P0    C_13    ×       ×       ×
+      P17    ×     C_13     ×       ×
+      P42    ×      ×      C_15     ×
+      P85    ×      ×       ×      C_13
 ```
 
-这张矩阵解释的是可见性，源码不需要先物化一个 `[38,38]` 的 dense mask。P17 的第一个 token 位于 packed 下标 9，却不能注意下标 `0…8` 的 P0；P0 的回答仍可注意它自己前面的六个 prompt token。
+这张矩阵解释的是可见性，源码不需要先物化一个 `[54,54]` 的 dense mask。P17 的第一个 token 位于 packed 下标 13，却不能注意下标 `0…12` 的 P0；P0 的回答仍可注意它自己前面的六个 prompt token。
 
 重置 position 本身不会让任意 attention 自动隔离样本。它必须被支持 packed 输入的实现解释成序列边界；仅把 RoPE 位置归零、再交给普通全局 causal mask，后面的样本仍可能看到前面的样本。本例依赖的正是上面的模型配置、patch 和变长 attention 调用组合。
 
@@ -185,32 +185,32 @@ query P0    C_9     ×       ×       ×
 设 hidden size 为 `H`、词表大小为 `V`，当前 FSDP/SP=1 路径的主要逻辑形状为：
 
 ```text
-input_ids           [1,38]
-  → token embedding [1,38,H]
-  → decoder layers  [1,38,H]
-  → LM head logits  [1,38,V]
-  → squeeze         [38,V]
-  → 选取下一token的log-prob [38]
+input_ids           [1,54]
+  → token embedding [1,54,H]
+  → decoder layers  [1,54,H]
+  → LM head logits  [1,54,V]
+  → squeeze         [54,V]
+  → 选取下一token的log-prob [54]
   → 按原offsets还原4条nested序列
-  → 提取response对应预测位置，补齐成 [4,5]
+  → 提取response对应预测位置，补齐成 [4,9]
 ```
 
 FSDP 状态分片不会把本例隐藏维 `H` 自动切成 `H/8`。每个 rank 都为自己的四条数据执行这些逻辑形状；FSDP 管理模型状态的存储与通信。后文改用 TP 时，层内张量的局部形状才会随 tensor-parallel 划分改变。
 
 模型调用设置 `use_cache=False`，因为这里一次输入已知的 prompt+response，计算所需条件概率；没有走 vLLM 那种逐 token 解码、维护生成 KV cache 的过程。
 
-普通非 fused 路径的 [`prepare_model_outputs`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/engine/fsdp/transformer_impl.py#L1377) 取得 logits，并按 temperature 缩放。本例 temperature=1.0，缩放是恒等操作。随后 `logprobs_from_logits` 提取实际 sampled token 的概率，输出 38 个标量，不把完整词表 logits 交给 controller。
+普通非 fused 路径的 [`prepare_model_outputs`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/engine/fsdp/transformer_impl.py#L1377) 取得 logits，并按 temperature 缩放。本例 temperature=1.0，缩放是恒等操作。随后 `logprobs_from_logits` 提取实际 sampled token 的概率，输出 54 个标量，不把完整词表 logits 交给 controller。
 
-label 来自 `torch.roll(input_ids_rmpad, shifts=-1)`。对 `P0_0_0`，六个 prompt token 后接三个回答 token，所以 logit 位置 `5、6、7` 分别预测 `r0、r1、r2`。packed 位置 8 的 label 是下一样本首 token，但该位置被 response 切片排除：
+label 来自 `torch.roll(input_ids_rmpad, shifts=-1)`。对 `P0_0_0`，六个 prompt token 后接七个回答 token，所以 logit 位置 `5…11` 分别预测 `r0…r6`。packed 位置 12 的 label 是下一样本首 token，但该位置被 response 切片排除：
 
 ```text
-P0：  values[ 5: 8] → 3个回答概率
-P17： values[14:19] → 5个回答概率
-P42： values[25:29] → 4个回答概率
-P85： values[35:37] → 2个回答概率
+P0：  values[ 5:12] → 7个回答概率
+P17： values[18:25] → 7个回答概率
+P42： values[31:40] → 9个回答概率
+P85： values[46:53] → 7个回答概率
 ```
 
-最后有 14 个有效 response log-prob，临时补成 `[4,5]`，与 old/ref probability、advantage、mask 逐位置运算。两个边界不能混淆：attention 边界阻止上下文串到另一条样本；response 切片排除跨样本 label 和其他不参与 PPO 的预测位置。后者不能修复前者发生的上下文污染。
+最后有 30 个有效 response log-prob，临时补成 `[4,9]`，与 old/ref probability、advantage、mask 逐位置运算。两个边界不能混淆：attention 边界阻止上下文串到另一条样本；response 切片排除跨样本 label 和其他不参与 PPO 的预测位置。后者不能修复前者发生的上下文污染。
 
 [`ppo_loss`](https://github.com/process-cxr/verl-upstream/blob/5b79827b04cee6e4b7b5ff737e047f1d72d50433/verl/workers/utils/losses.py#L59) 对这些概率执行 05 的 clipping、mask、token-mean 和 reference KL，得到可微标量。此时 P0 的学习信号已连接到 LM head、decoder、embedding 及其 FSDP 参数，接下来才有 `backward()` 可执行的计算图。
 
@@ -341,4 +341,4 @@ rollout 接收权重需要生成模型能理解的参数名和张量。Megatron 
 
 本例关闭定期磁盘 checkpoint，但每轮更新后的 rollout 权重同步仍要发生。至此，P0 的回答已经通过 loss 和梯度改变 worker 中的 actor。08 接着解释如何让四个 vLLM replica 使用新的 `θ4`，并在共用八张 GPU 时协调训练状态与生成显存。
 
-FSDP2、Ulysses SP>1、dynamic batching 等扩展也应从这条主线比较：FSDP2 更换参数分片与同步 API；SP 让同一条序列的计算跨卡；dynamic batching 改变 micro-batch 的成员和形状。它们不会使原来的 `512→64→16→4` 与 `[1,38]` 无条件保持成立。通用机制可结合 [[training/distributed-training/fsdp|FSDP]] 和 [[training/distributed-training/megatron|Megatron 与 3D 并行]] 阅读。
+FSDP2、Ulysses SP>1、dynamic batching 等扩展也应从这条主线比较：FSDP2 更换参数分片与同步 API；SP 让同一条序列的计算跨卡；dynamic batching 改变 micro-batch 的成员和形状。它们不会使原来的 `512→64→16→4` 与 `[1,54]` 无条件保持成立。通用机制可结合 [[training/distributed-training/fsdp|FSDP]] 和 [[training/distributed-training/megatron|Megatron 与 3D 并行]] 阅读。
